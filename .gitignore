@@ -1,0 +1,12 @@
+# Entorno virtual e IDE
+venv/
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+
+# Credenciales y datos locales
+.env
+menu_actual.json
+ultimo_menu.pdf
+usuarios.json
