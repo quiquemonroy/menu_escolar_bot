@@ -358,7 +358,7 @@ async def recibir_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         await aviso.edit_text(
-            f"❌ <b>Error al procesar el PDF de Los Caños:</b>\n<code>{esc(str(e))}</code>",
+            f"❌ <b>ERROR AL PROCESAR EL PDF DE LOS CAÑOS</b>\n━━━━━━━━━━━━━━━━━━━━\n<blockquote>{esc(str(e)[:3500])}</blockquote>",
             parse_mode="HTML",
             reply_markup=teclado_principal(),
         )
@@ -578,7 +578,7 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 msg = "ℹ️ <b>Sin novedades en El Raso</b>\nEl PDF de la web sigue siendo el mismo."
         except Exception as e:
-            msg = f"⚠️ <b>No se pudo actualizar El Raso ahora:</b>\n<code>{esc(str(e)[:250])}</code>"
+            msg = f"⚠️ <b>ERROR AL ACTUALIZAR CEIP EL RASO</b>\n━━━━━━━━━━━━━━━━━━━━\n<blockquote>{esc(str(e)[:3500])}</blockquote>"
         await query.edit_message_text(msg, parse_mode="HTML", reply_markup=teclado_principal())
 
 async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):

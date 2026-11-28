@@ -7,6 +7,8 @@ import hashlib
 import calendar
 import datetime
 from pathlib import Path
+import httpx
+import pytz
 import requests
 import urllib3.util.connection as urllib3_cn
 from bs4 import BeautifulSoup
@@ -16,12 +18,13 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-# Forzar IPv4 para evitar cuelgues de negociación IPv6 en Raspberry Pi
+# Forzar IPv4 en requests y urllib3
 def _allowed_gai_family():
     return socket.AF_INET
 
 urllib3_cn.allowed_gai_family = _allowed_gai_family
 
+ZONA_HORARIA = pytz.timezone("Europe/Madrid")
 BASE_DIR = Path(__file__).resolve().parent
 MENUS_DIR = BASE_DIR / "menus"
 MENUS_DIR.mkdir(exist_ok=True)
@@ -83,7 +86,7 @@ def elegir_cena_equilibrada(primero: str, segundo: str, indice: int) -> tuple[st
 
 def buscar_url_pdf() -> str | None:
     headers = {"User-Agent": "Mozilla/5.0"}
-    resp = requests.get(URL_COLEGIO, headers=headers, timeout=15)
+    resp = requests.get(URL_COLEGIO, headers=headers, timeout=12)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
@@ -117,6 +120,65 @@ def detectar_mes_y_anio(texto_completo: str) -> tuple[int, int]:
         return mes, anio
     hoy = datetime.date.today()
     return hoy.month, hoy.year
+
+def formatear_error_gemini(errores_por_modelo: list[tuple[str, str, float]]) -> str:
+    """Construye un informe detallado de errores y calcula la hora exacta de reinicio si hay 429."""
+    ahora = datetime.datetime.now(ZONA_HORARIA)
+    segundos_espera_min: float | None = None
+    lineas_detalle = []
+
+    for modelo, err_txt, duracion in errores_por_modelo:
+        # Extraer segundos de espera desde retryDelay ('39790s') o 'Please retry in 11h3m10s'
+        m_sec = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+(?:\.\d+)?)s", err_txt)
+        if m_sec:
+            segs = float(m_sec.group(1))
+            if segundos_espera_min is None or segs < segundos_espera_min:
+                segundos_espera_min = segs
+        else:
+            m_hms = re.search(r"Please retry in\s*(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", err_txt)
+            if m_hms:
+                h = int(m_hms.group(1) or 0)
+                m = int(m_hms.group(2) or 0)
+                s = float(m_hms.group(3) or 0)
+                segs = h * 3600 + m * 60 + s
+                if segundos_espera_min is None or segs < segundos_espera_min:
+                    segundos_espera_min = segs
+
+        # Extraer motivo limpio de la API
+        m_msg = re.search(r"['\"]message['\"]:\s*['\"]([^'\"]+)['\"]", err_txt)
+        if m_msg:
+            motivo = m_msg.group(1).split("\\n")[0]
+        else:
+            motivo = err_txt.splitlines()[0][:180]
+
+        lineas_detalle.append(f"• {modelo} ({duracion:.1f}s): {motivo}")
+
+    bloque_reintento = ""
+    if segundos_espera_min is not None:
+        hora_disponible = ahora + datetime.timedelta(seconds=segundos_espera_min)
+        horas_rest = int(segundos_espera_min // 3600)
+        mins_rest = int((segundos_espera_min % 3600) // 60)
+        segs_rest = int(segundos_espera_min % 60)
+
+        partes_tiempo = []
+        if horas_rest:
+            partes_tiempo.append(f"{horas_rest}h")
+        if mins_rest:
+            partes_tiempo.append(f"{mins_rest}m")
+        if not horas_rest:
+            partes_tiempo.append(f"{segs_rest}s")
+
+        dia_txt = "hoy" if hora_disponible.date() == ahora.date() else f"mañana ({hora_disponible.strftime('%d/%m')})"
+        bloque_reintento = (
+            f"\n⏳ Cuota/tiempo excedido. Podrás volver a intentarlo {dia_txt} a las "
+            f"{hora_disponible.strftime('%H:%M:%S')} (dentro de {' '.join(partes_tiempo)}).\n"
+        )
+
+    return (
+        "No se pudo completar el análisis con la IA.\n"
+        f"{bloque_reintento}\n"
+        "Detalle por modelo:\n" + "\n".join(lineas_detalle)
+    )
 
 # ==========================================
 # 1. PARSER GEOMÉTRICO LOCAL (LOS CAÑOS)
@@ -284,7 +346,7 @@ def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
     return dias_extraidos
 
 # ==========================================
-# 2. PARSER CON IA LIGERA (CEIP EL RASO)
+# 2. PARSER CON IA LIGERA Y SIN REINTENTOS LENTOS (CEIP EL RASO)
 # ==========================================
 
 def extraer_texto_elraso(ruta_pdf: Path) -> str:
@@ -299,7 +361,19 @@ def extraer_texto_elraso(ruta_pdf: Path) -> str:
 
 def procesar_elraso_con_ia(ruta_pdf: Path, nuevo_hash: str, nombre_centro: str, url_origen: str) -> dict:
     texto_pdf = extraer_texto_elraso(ruta_pdf)
-    client = genai.Client(http_options=types.HttpOptions(timeout=18_000))
+
+    # Forzar IPv4 en httpx (local_address="0.0.0.0") y 1 solo intento por modelo para evitar esperas de minutos en RPi
+    http_client_ipv4 = httpx.Client(
+        transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+        timeout=httpx.Timeout(12.0, connect=5.0),
+    )
+    client = genai.Client(
+        http_options=types.HttpOptions(
+            timeout=12_000,
+            httpx_client=http_client_ipv4,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+    )
 
     prompt = (
         f"Extrae el menú escolar mensual de '{nombre_centro}'. "
@@ -323,23 +397,31 @@ def procesar_elraso_con_ia(ruta_pdf: Path, nuevo_hash: str, nombre_centro: str, 
     )
 
     texto_json = None
-    for modelo in MODELOS_ACTIVOS:
-        inicio = time.time()
-        try:
-            print(f"Analizando {nombre_centro} con {modelo}...")
-            response = client.models.generate_content(
-                model=modelo,
-                contents=contenido,
-                config=config_rapida,
-            )
-            print(f"✓ Completado con {modelo} en {time.time() - inicio:.1f}s")
-            texto_json = response.text
-            break
-        except Exception as e:
-            print(f"↳ {modelo} falló tras {time.time() - inicio:.1f}s ({type(e).__name__}: {e}), saltando...")
+    errores_registrados: list[tuple[str, str, float]] = []
+
+    try:
+        for modelo in MODELOS_ACTIVOS:
+            inicio = time.time()
+            try:
+                print(f"Analizando {nombre_centro} con {modelo}...")
+                response = client.models.generate_content(
+                    model=modelo,
+                    contents=contenido,
+                    config=config_rapida,
+                )
+                print(f"✓ Completado con {modelo} en {time.time() - inicio:.1f}s")
+                texto_json = response.text
+                break
+            except Exception as e:
+                duracion = time.time() - inicio
+                err_str = f"{type(e).__name__}: {e}"
+                print(f"↳ {modelo} falló tras {duracion:.1f}s ({err_str[:140]}), saltando...")
+                errores_registrados.append((modelo, err_str, duracion))
+    finally:
+        http_client_ipv4.close()
 
     if not texto_json:
-        raise RuntimeError("No se pudo completar el análisis de El Raso.")
+        raise RuntimeError(formatear_error_gemini(errores_registrados))
 
     datos_base = json.loads(texto_json)
     dias_completos = []
@@ -428,7 +510,7 @@ def actualizar_menu_si_procede() -> bool:
         print("No se encontró ningún enlace de mes en la web.")
         return False
 
-    resp_pdf = requests.get(url_pdf, timeout=15)
+    resp_pdf = requests.get(url_pdf, timeout=12)
     resp_pdf.raise_for_status()
     nuevo_hash = calcular_hash(resp_pdf.content)
 
