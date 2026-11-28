@@ -66,6 +66,15 @@ def fecha_bonita(fecha_iso: str) -> str:
 def esc(texto: str) -> str:
     return html.escape(str(texto or ""))
 
+def obtener_nombre_usuario(update: Update) -> str:
+    user = update.effective_user
+    if not user:
+        return "Usuario/a"
+    nombre = user.full_name or user.first_name or "Usuario/a"
+    if user.username:
+        return f"{nombre} (@{user.username})"
+    return nombre
+
 def cargar_datos(cole_id: str) -> dict:
     ruta = COLEGIOS[cole_id]["json"]
     if not ruta.exists():
@@ -77,7 +86,12 @@ def cargar_usuarios() -> dict:
     if not ARCHIVO_USUARIOS.exists():
         inicial = {}
         if CHAT_ID_DEFAULT:
-            inicial[str(CHAT_ID_DEFAULT)] = {"hora": "15:30", "activo": True, "autorizado": True}
+            inicial[str(CHAT_ID_DEFAULT)] = {
+                "nombre": "Administrador/a",
+                "hora": "15:30",
+                "activo": True,
+                "autorizado": True,
+            }
             guardar_usuarios(inicial)
         return inicial
     with open(ARCHIVO_USUARIOS, "r", encoding="utf-8") as f:
@@ -88,8 +102,6 @@ def guardar_usuarios(usuarios: dict) -> None:
         json.dump(usuarios, f, ensure_ascii=False, indent=2)
 
 def esta_autorizado(chat_id: str) -> bool:
-    if CHAT_ID_DEFAULT and chat_id == str(CHAT_ID_DEFAULT):
-        return True
     usuarios = cargar_usuarios()
     return chat_id in usuarios and usuarios[chat_id].get("autorizado", True)
 
@@ -162,11 +174,11 @@ def texto_ayuda() -> str:
         "<blockquote>"
         "Envía o reenvía el archivo <b>.pdf</b> del menú directamente a este chat. El bot lo leerá solo, extraerá la variante vegetariana (o general) y lo guardará."
         "</blockquote>\n"
-        "⏰ <b>Avisos y botones:</b>\n"
+        "⏰ <b>Avisos y sesión:</b>\n"
         "<blockquote>"
         "• <b>☀️ Hoy / ⏭️ Mañana:</b> Muestra lo que han comido en ambos colegios ese día y una cena equilibrada.\n"
-        "• <b>📅 Semana / 🗓️ Mes / 📄 PDF:</b> Permiten elegir qué colegio consultar.\n"
-        "• <b>⏰ Configurar aviso:</b> Cada usuario elige su propia hora de notificación diaria (Lunes a Viernes)."
+        "• <b>⏰ Configurar aviso:</b> Elige tu propia hora de notificación diaria (Lunes a Viernes).\n"
+        "• <b>🚪 Cerrar sesión (/logout):</b> Borra tu registro y desactiva tus avisos."
         "</blockquote>"
     )
 
@@ -194,7 +206,10 @@ def teclado_principal() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("🔄 Web El Raso", callback_data="actualizar"),
-            InlineKeyboardButton("❓ Ayuda / Subir PDF", callback_data="ayuda"),
+            InlineKeyboardButton("❓ Ayuda", callback_data="ayuda"),
+        ],
+        [
+            InlineKeyboardButton("🚪 Cerrar sesión", callback_data="cerrar_sesion"),
         ],
     ]
     return InlineKeyboardMarkup(botones)
@@ -258,15 +273,34 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     usuarios = cargar_usuarios()
-    if chat_id not in usuarios:
-        usuarios[chat_id] = {"hora": "15:30", "activo": True, "autorizado": True}
+    nombre = obtener_nombre_usuario(update)
+    if chat_id in usuarios:
+        usuarios[chat_id]["nombre"] = nombre
         guardar_usuarios(usuarios)
-        programar_aviso_usuario(context.job_queue, int(chat_id), "15:30")
 
     await update.message.reply_text(
         texto_inicio(chat_id),
         parse_mode="HTML",
         reply_markup=teclado_principal(),
+    )
+
+async def comando_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = str(update.effective_chat.id)
+    usuarios = cargar_usuarios()
+
+    if chat_id in usuarios:
+        del usuarios[chat_id]
+        guardar_usuarios(usuarios)
+
+    programar_aviso_usuario(context.job_queue, int(chat_id), None)
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "🚪 <b>SESIÓN CERRADA</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "Tu registro se ha eliminado y tus avisos diarios han quedado desactivados.\n\n"
+        "Si quieres volver a entrar más adelante, escribe la contraseña de acceso.",
+        parse_mode="HTML",
     )
 
 async def comando_ayuda(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -342,12 +376,29 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     hoy = datetime.datetime.now(ZONA_HORARIA).date()
+    nombre = obtener_nombre_usuario(update)
 
     if query.data != "hora_manual":
         context.user_data["esperando_hora"] = False
 
     if query.data == "volver":
         await query.edit_message_text(texto_inicio(chat_id), parse_mode="HTML", reply_markup=teclado_principal())
+
+    elif query.data == "cerrar_sesion":
+        usuarios = cargar_usuarios()
+        if chat_id in usuarios:
+            del usuarios[chat_id]
+            guardar_usuarios(usuarios)
+        programar_aviso_usuario(context.job_queue, int(chat_id), None)
+        context.user_data.clear()
+
+        await query.edit_message_text(
+            "🚪 <b>SESIÓN CERRADA</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Tu registro se ha eliminado y tus avisos diarios han quedado desactivados.\n\n"
+            "Escribe la contraseña si quieres volver a entrar.",
+            parse_mode="HTML",
+        )
 
     elif query.data == "ayuda":
         await query.edit_message_text(
@@ -372,7 +423,12 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif query.data.startswith("set_hora:"):
         nueva_hora = query.data.split(":", 1)[1]
         usuarios = cargar_usuarios()
-        usuarios[chat_id] = {"hora": nueva_hora, "activo": True, "autorizado": True}
+        usuarios[chat_id] = {
+            "nombre": nombre,
+            "hora": nueva_hora,
+            "activo": True,
+            "autorizado": True,
+        }
         guardar_usuarios(usuarios)
         programar_aviso_usuario(context.job_queue, int(chat_id), nueva_hora)
 
@@ -400,7 +456,12 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif query.data == "desactivar_aviso":
         usuarios = cargar_usuarios()
         hora_previa = usuarios.get(chat_id, {}).get("hora", "15:30")
-        usuarios[chat_id] = {"hora": hora_previa, "activo": False, "autorizado": True}
+        usuarios[chat_id] = {
+            "nombre": nombre,
+            "hora": hora_previa,
+            "activo": False,
+            "autorizado": True,
+        }
         guardar_usuarios(usuarios)
         programar_aviso_usuario(context.job_queue, int(chat_id), None)
 
@@ -520,16 +581,20 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
     texto_usuario = update.message.text.strip()
+    nombre = obtener_nombre_usuario(update)
 
-    # 1. Comprobar contraseña si el usuario aún no está autorizado
     if not esta_autorizado(chat_id):
         if texto_usuario == BOT_PASSWORD:
             usuarios = cargar_usuarios()
-            usuarios[chat_id] = {"hora": "15:30", "activo": True, "autorizado": True}
+            usuarios[chat_id] = {
+                "nombre": nombre,
+                "hora": "15:30",
+                "activo": True,
+                "autorizado": True,
+            }
             guardar_usuarios(usuarios)
             programar_aviso_usuario(context.job_queue, int(chat_id), "15:30")
 
-            # Intentar borrar el mensaje con la contraseña para mayor limpieza
             try:
                 await update.message.delete()
             except Exception:
@@ -538,7 +603,7 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 "🔓 <b>¡ACCESO CONCEDIDO!</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "Bienvenido/a. Ya tienes activado el resumen diario de lunes a viernes a las <b>15:30</b> (puedes cambiarlo cuando quieras).\n\n"
+                f"Hola, <b>{esc(nombre)}</b>. Ya tienes activado el resumen diario de lunes a viernes a las <b>15:30</b> (puedes cambiarlo cuando quieras).\n\n"
                 + texto_inicio(chat_id),
                 parse_mode="HTML",
                 reply_markup=teclado_principal(),
@@ -550,7 +615,6 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # 2. Si está autorizado y está introduciendo una hora manual
     if not context.user_data.get("esperando_hora"):
         return
 
@@ -564,7 +628,12 @@ async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     hora_formateada = f"{int(match.group(1)):02d}:{int(match.group(2)):02d}"
     usuarios = cargar_usuarios()
-    usuarios[chat_id] = {"hora": hora_formateada, "activo": True, "autorizado": True}
+    usuarios[chat_id] = {
+        "nombre": nombre,
+        "hora": hora_formateada,
+        "activo": True,
+        "autorizado": True,
+    }
     guardar_usuarios(usuarios)
     programar_aviso_usuario(context.job_queue, int(chat_id), hora_formateada)
 
@@ -616,6 +685,7 @@ async def post_init(application: Application) -> None:
     await application.bot.set_my_commands([
         ("start", "Abrir el panel principal de comedores"),
         ("ayuda", "Ver cómo funciona y cómo subir PDFs"),
+        ("logout", "Cerrar sesión y borrar tus avisos"),
     ])
 
 def main():
@@ -624,6 +694,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("ayuda", comando_ayuda))
     app.add_handler(CommandHandler("help", comando_ayuda))
+    app.add_handler(CommandHandler("logout", comando_logout))
     app.add_handler(CallbackQueryHandler(manejar_botones))
     app.add_handler(MessageHandler(filters.Document.PDF, recibir_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, manejar_texto))
@@ -640,7 +711,7 @@ def main():
     for cid, pref in usuarios.items():
         if pref.get("autorizado", True) and pref.get("activo", True) and pref.get("hora"):
             programar_aviso_usuario(job_queue, int(cid), pref["hora"])
-            print(f"Aviso programado para usuario {cid} a las {pref['hora']}")
+            print(f"Aviso programado para {pref.get('nombre', cid)} ({cid}) a las {pref['hora']}")
 
     app.run_polling(drop_pending_updates=True)
 
