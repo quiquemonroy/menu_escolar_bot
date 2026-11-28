@@ -110,7 +110,7 @@ sudo systemctl enable --now bot-comedor.service
 
 git add README.md
 git commit -m "Añadir documentación completa en README.md"
-git push origin main
+git push origin main as
 
 ```
 
