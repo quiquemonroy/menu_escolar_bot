@@ -34,29 +34,47 @@ menu_escolar_bot/
     ├── elraso.json
     ├── loscanos.pdf
     └── loscanos.json
+
 ```
 
-🚀 Instalación y despliegue
-1. Clonar el repositorio y crear el entorno virtual
-Bash
+---
+
+## 🚀 Instalación y despliegue
+
+### 1. Clonar el repositorio y crear el entorno virtual
+
+```bash
 git clone [https://github.com/quiquemonroy/menu_escolar_bot.git](https://github.com/quiquemonroy/menu_escolar_bot.git) ~/bot_comedor
 cd ~/bot_comedor
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-2. Configurar variables de entorno
-Crea un archivo .env en la raíz del proyecto con tus credenciales:
-Fragmento de código
+
+```
+
+### 2. Configurar variables de entorno
+
+Crea un archivo `.env` en la raíz del proyecto con tus credenciales:
+
+```env
 TELEGRAM_TOKEN=tu_token_de_botfather
 CHAT_ID=tu_chat_id_administrador
 BOT_PASSWORD=COMIDACOLES
 GEMINI_API_KEY=tu_api_key_de_google_ai_studio
-3. Ejecución manual de prueba
-Bash
+
+```
+
+### 3. Ejecución manual de prueba
+
+```bash
 python scraper_parser.py
 python bot.py
-4. Servicio permanente en Raspberry Pi (systemd)
-Bash
+
+```
+
+### 4. Servicio permanente en Raspberry Pi (`systemd`)
+
+```bash
 sudo tee /etc/systemd/system/bot-comedor.service > /dev/null << EOF
 [Unit]
 Description=Bot de Telegram Comedores Escolares
@@ -72,3 +90,28 @@ RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now bot-comedor.service
+
+```
+
+---
+
+## 🛠️ Comandos disponibles en Telegram
+
+| Comando | Descripción |
+| --- | --- |
+| `/start` | Abre el panel principal interactivo |
+| `/ayuda` | Muestra la guía de uso y carga de PDFs |
+| `/logout` | Cierra la sesión, elimina el usuario de `usuarios.json` y desactiva sus avisos |
+| EOF |  |
+
+git add README.md
+git commit -m "Añadir documentación completa en README.md"
+git push origin main
+
+```
+
+```
