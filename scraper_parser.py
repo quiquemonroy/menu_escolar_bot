@@ -1,4 +1,6 @@
+import os
 import re
+import time
 import json
 import hashlib
 import calendar
@@ -8,6 +10,9 @@ import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 from pypdf import PdfReader, mult
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
 MENUS_DIR = BASE_DIR / "menus"
@@ -21,6 +26,7 @@ ARCHIVO_JSON_LOSCANOS = MENUS_DIR / "loscanos.json"
 ARCHIVO_PDF_LOSCANOS = MENUS_DIR / "loscanos.pdf"
 
 MESES_REGEX = re.compile(r"^(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\s+20\d{2}$", re.IGNORECASE)
+MODELOS_ACTIVOS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
 
 MESES_MAP = {
     "enero": 1, "febrero": 2, "marzo": 3, "abril": 4,
@@ -46,6 +52,19 @@ BANCO_CENAS = {
         ("Sopa de fideos finos con huevo cocido y zanahoria", "Reconfortante y completa tras un mediodía ligero.", "https://www.directoalpaladar.com/recetas-de-sopas-y-cremas/sopa-fideos-verduras-receta"),
     ],
 }
+
+class DiaMenuIA(BaseModel):
+    fecha: str
+    primero: str
+    segundo: str
+    postre: str
+    cena_titulo: str
+    cena_detalle: str
+    receta_url: str
+
+class MenuMensualIA(BaseModel):
+    mes: str
+    dias: list[DiaMenuIA]
 
 def elegir_cena_equilibrada(primero: str, segundo: str, indice: int) -> tuple[str, str, str]:
     texto = f"{primero} {segundo}".lower()
@@ -94,6 +113,10 @@ def detectar_mes_y_anio(texto_completo: str) -> tuple[int, int]:
     hoy = datetime.date.today()
     return hoy.month, hoy.year
 
+# ==========================================
+# 1. PARSER GEOMÉTRICO LOCAL (LOS CAÑOS)
+# ==========================================
+
 def extraer_fragmentos_visuales(page) -> tuple[list[tuple[float, float, str]], float, float]:
     w_raw = float(page.mediabox.width)
     h_raw = float(page.mediabox.height)
@@ -124,7 +147,6 @@ def extraer_fragmentos_visuales(page) -> tuple[list[tuple[float, float, str]], f
     return fragmentos, w_raw, h_raw
 
 def kmeans_1d(valores: list[float], k: int = 5) -> list[float]:
-    """Encuentra exactamente k centros ordenados de menor a mayor en 1D."""
     vals = sorted(valores)
     if len(vals) <= k:
         return vals
@@ -135,18 +157,13 @@ def kmeans_1d(valores: list[float], k: int = 5) -> list[float]:
         for v in vals:
             idx = min(range(k), key=lambda i: abs(v - centros[i]))
             grupos[idx].append(v)
-        nuevos = []
-        for i in range(k):
-            if grupos[i]:
-                nuevos.append(sum(grupos[i]) / len(grupos[i]))
-            else:
-                nuevos.append(centros[i])
+        nuevos = [sum(grupos[i]) / len(grupos[i]) if grupos[i] else centros[i] for i in range(k)]
         if max(abs(a - b) for a, b in zip(centros, nuevos)) < 0.1:
             break
         centros = nuevos
     return sorted(centros)
 
-def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
+def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
     fragmentos, ancho, alto = extraer_fragmentos_visuales(page)
 
     semanas_mes = [sem[:5] for sem in calendar.monthcalendar(anio, mes) if any(d != 0 for d in sem[:5])]
@@ -158,7 +175,6 @@ def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
             if dia_num != 0:
                 dia_a_celda[dia_num] = (fila_idx, col_idx)
 
-    # 1. Límites Y de la tabla
     dias_cabecera = {"lunes": 0, "martes": 1, "miércoles": 2, "miercoles": 2, "jueves": 3, "viernes": 4}
     y_cabeceras = [y for _, y, t in fragmentos if t.lower().strip() in dias_cabecera]
     y_techo_tabla = (min(y_cabeceras) - 4.0) if y_cabeceras else (alto * 0.85)
@@ -173,27 +189,22 @@ def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
     if not textos_tabla:
         return []
 
-    # 2. Detectar los 5 centros X reales de las columnas mediante K-means sobre los inicios de texto de los platos
     xs_platos = [
         x for x, y, t in textos_tabla
         if not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
         and not re.match(r"^(Kcal|Prot|Lip|HC):", t, re.IGNORECASE)
     ]
     centros_col = kmeans_1d(xs_platos, 5)
-    # Si por alguna razón K-means juntó 2 columnas, forzar 5 centros equidistantes entre min y max reales
     if len(centros_col) < 5 or min(centros_col[i+1] - centros_col[i] for i in range(4)) < 45.0:
         min_x, max_x = min(xs_platos), max(xs_platos)
         centros_col = [min_x + i * (max_x - min_x) / 4.0 for i in range(5)]
 
-    # 3. Detectar los centros Y reales de las filas de semanas mediante K-means sobre las Y de los platos
     ys_platos = [
         y for x, y, t in textos_tabla
         if not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
     ]
-    # Ordenar centros_fila de arriba (mayor Y) a abajo (menor Y)
     centros_fila = sorted(kmeans_1d(ys_platos, num_semanas), reverse=True)
 
-    # 4. Asignar cada fragmento a su celda (fila, col) más cercana en (X, Y)
     celdas: dict[int, list[tuple[float, float, str]]] = {d: [] for d in dia_a_celda}
 
     for x, y, t in textos_tabla:
@@ -209,7 +220,6 @@ def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
         if dia_num != 0:
             celdas[dia_num].append((x, y, t))
 
-    # 5. Limpiar platos y postres de cada día
     dias_extraidos = []
     for dia_num, items in sorted(celdas.items()):
         if not items:
@@ -218,7 +228,6 @@ def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
         fecha_dt = datetime.date(anio, mes, dia_num)
         items.sort(key=lambda it: (-round(it[1], 1), it[0]))
 
-        # Unir solo fragmentos en la misma línea horizontal exacta (diferencia Y < 1.5pt)
         lineas = []
         for x, y, t in items:
             if lineas and abs(lineas[-1][0] - y) < 1.5:
@@ -269,10 +278,98 @@ def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
 
     return dias_extraidos
 
+# ==========================================
+# 2. PARSER CON IA (CEIP EL RASO)
+# ==========================================
+
+def extraer_texto_elraso(ruta_pdf: Path) -> str:
+    reader = PdfReader(str(ruta_pdf))
+    paginas = []
+    for i, page in enumerate(reader.pages, start=1):
+        texto = page.extract_text() or ""
+        if texto.strip():
+            paginas.append(f"--- PÁGINA {i} ---\n{texto}")
+    # Priorizar las páginas donde aparece menú vegetariano si el PDF tiene muchas hojas de alergias
+    veg = [p for p in paginas if "vegetarian" in p.lower()]
+    return "\n\n".join(veg if veg else paginas)
+
+def procesar_elraso_con_ia(ruta_pdf: Path, nuevo_hash: str, nombre_centro: str, url_origen: str) -> dict:
+    texto_pdf = extraer_texto_elraso(ruta_pdf)
+    client = genai.Client(http_options=types.HttpOptions(timeout=35_000))
+
+    prompt = (
+        f"Analiza el texto extraído del PDF del menú escolar de '{nombre_centro}'. "
+        "Si hay varias dietas/alergias, extrae ÚNICAMENTE el menú OVOLACTOVEGETARIANO o VEGETARIANO. "
+        "Para cada día lectivo devuelve:\n"
+        "- fecha: formato YYYY-MM-DD (deduce mes y año del encabezado)\n"
+        "- primero: primer plato limpio\n"
+        "- segundo: segundo plato limpio\n"
+        "- postre: postre limpio\n"
+        "- cena_titulo: nombre corto de una cena vegetariana complementaria\n"
+        "- cena_detalle: 1 frase corta (máx 12 palabras) de preparación rápida\n"
+        "- receta_url: enlace directo a una receta vegetariana sencilla en español"
+    )
+
+    if len(texto_pdf.strip()) > 100:
+        print(f"[{nombre_centro}] Enviando texto de página vegetariana a IA ({len(texto_pdf)} caracteres)...")
+        contenido = [prompt, texto_pdf]
+    else:
+        print(f"[{nombre_centro}] PDF sin texto extraíble, enviando bytes a IA...")
+        parte_pdf = types.Part.from_bytes(data=ruta_pdf.read_bytes(), mime_type="application/pdf")
+        contenido = [parte_pdf, prompt]
+
+    config_rapida = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=MenuMensualIA,
+        temperature=0.1,
+    )
+
+    texto_json = None
+    for ronda in (1, 2):
+        for modelo in MODELOS_ACTIVOS:
+            inicio = time.time()
+            try:
+                print(f"Analizando {nombre_centro} con {modelo} (ronda {ronda}/2)...")
+                response = client.models.generate_content(
+                    model=modelo,
+                    contents=contenido,
+                    config=config_rapida,
+                )
+                print(f"✓ Completado con {modelo} en {time.time() - inicio:.1f}s")
+                texto_json = response.text
+                break
+            except Exception as e:
+                print(f"↳ {modelo} falló tras {time.time() - inicio:.1f}s ({type(e).__name__}), saltando...")
+                time.sleep(0.5)
+        if texto_json:
+            break
+
+    if not texto_json:
+        raise RuntimeError("No se pudo completar el análisis de El Raso con los modelos disponibles.")
+
+    resultado = json.loads(texto_json)
+    resultado["hash_pdf"] = nuevo_hash
+    resultado["url_origen"] = url_origen
+    resultado["centro"] = nombre_centro
+    return resultado
+
+# ==========================================
+# 3. PUNTO DE ENTRADA UNIFICADO
+# ==========================================
+
 def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url_origen: str = "Subido manualmente por Telegram") -> dict:
     contenido_bytes = ruta_pdf.read_bytes()
     nuevo_hash = calcular_hash(contenido_bytes)
 
+    # Si es El Raso, usar el flujo con IA
+    if "raso" in nombre_centro.lower():
+        resultado = procesar_elraso_con_ia(ruta_pdf, nuevo_hash, nombre_centro, url_origen)
+        with open(ruta_json, "w", encoding="utf-8") as f:
+            json.dump(resultado, f, ensure_ascii=False, indent=2)
+        print(f"[{nombre_centro}] Menú actualizado con IA: {resultado.get('mes')} ({len(resultado.get('dias', []))} días).")
+        return resultado
+
+    # Si es Los Caños, usar el parser geométrico local instantáneo
     reader = PdfReader(str(ruta_pdf))
     textos_paginas = [(i, p, p.extract_text() or "") for i, p in enumerate(reader.pages)]
     todo_texto = "\n".join(t for _, _, t in textos_paginas)
@@ -284,7 +381,7 @@ def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url
             pagina_objetivo = page
             break
 
-    dias_base = parsear_calendario_5_columnas(pagina_objetivo, mes, anio)
+    dias_base = parsear_calendario_local(pagina_objetivo, mes, anio)
     if not dias_base:
         raise ValueError("No se pudieron detectar celdas de días en el PDF.")
 
@@ -340,8 +437,9 @@ def actualizar_menu_si_procede() -> bool:
     return True
 
 if __name__ == "__main__":
-    if ARCHIVO_PDF_LOSCANOS.exists():
-        res = procesar_pdf_a_json(ARCHIVO_PDF_LOSCANOS, ARCHIVO_JSON_LOSCANOS, "Los Caños")
-        for d in res["dias"]:
-            print(f"{d['fecha']}: {d['primero']} | {d['segundo']} | {d['postre']}")
+    from dotenv import load_dotenv
+    load_dotenv()
+    rm_json = ARCHIVO_JSON_ELRASO.exists()
+    if rm_json:
+        ARCHIVO_JSON_ELRASO.unlink()
     actualizar_menu_si_procede()
