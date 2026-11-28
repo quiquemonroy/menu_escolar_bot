@@ -570,12 +570,15 @@ async def manejar_botones(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif query.data == "actualizar":
         await query.edit_message_text("🔎 <i>Comprobando la web de CEIP El Raso...</i>", parse_mode="HTML")
-        actualizado = await asyncio.to_thread(actualizar_menu_si_procede)
-        if actualizado:
-            nuevos_datos = cargar_datos("elraso")
-            msg = f"💚 <b>¡Menú de El Raso actualizado!</b>\nYa está cargado <b>{esc(nuevos_datos.get('mes', ''))}</b>."
-        else:
-            msg = "ℹ️ <b>Sin novedades en El Raso</b>\nEl PDF de la web sigue siendo el mismo."
+        try:
+            actualizado = await asyncio.to_thread(actualizar_menu_si_procede)
+            if actualizado:
+                nuevos_datos = cargar_datos("elraso")
+                msg = f"💚 <b>¡Menú de El Raso actualizado!</b>\nYa está cargado <b>{esc(nuevos_datos.get('mes', ''))}</b>."
+            else:
+                msg = "ℹ️ <b>Sin novedades en El Raso</b>\nEl PDF de la web sigue siendo el mismo."
+        except Exception as e:
+            msg = f"⚠️ <b>No se pudo actualizar El Raso ahora:</b>\n<code>{esc(str(e)[:250])}</code>"
         await query.edit_message_text(msg, parse_mode="HTML", reply_markup=teclado_principal())
 
 async def manejar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):

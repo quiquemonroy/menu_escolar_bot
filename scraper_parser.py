@@ -34,7 +34,7 @@ ARCHIVO_JSON_LOSCANOS = MENUS_DIR / "loscanos.json"
 ARCHIVO_PDF_LOSCANOS = MENUS_DIR / "loscanos.pdf"
 
 MESES_REGEX = re.compile(r"^(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\s+20\d{2}$", re.IGNORECASE)
-MODELOS_ACTIVOS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"]
+MODELOS_ACTIVOS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.6-flash"]
 
 MESES_MAP = {
     "enero": 1, "febrero": 2, "marzo": 3, "abril": 4,
