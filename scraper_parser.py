@@ -1,39 +1,61 @@
-import os
 import re
-import time
 import json
 import hashlib
+import calendar
+import datetime
 from pathlib import Path
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
-from pypdf import PdfReader
-from google import genai
-from google.genai import types
-from google.genai.errors import ServerError, ClientError
-from pydantic import BaseModel
+from pypdf import PdfReader, mult
 
 BASE_DIR = Path(__file__).resolve().parent
+MENUS_DIR = BASE_DIR / "menus"
+MENUS_DIR.mkdir(exist_ok=True)
+
 URL_COLEGIO = "https://www.educa2.madrid.org/web/centro.cp.elraso.moralzarzal/menu-comedor-mensual"
-ARCHIVO_JSON = BASE_DIR / "menu_actual.json"
-ARCHIVO_PDF = BASE_DIR / "ultimo_menu.pdf"
+ARCHIVO_JSON_ELRASO = MENUS_DIR / "elraso.json"
+ARCHIVO_PDF_ELRASO = MENUS_DIR / "elraso.pdf"
+
+ARCHIVO_JSON_LOSCANOS = MENUS_DIR / "loscanos.json"
+ARCHIVO_PDF_LOSCANOS = MENUS_DIR / "loscanos.pdf"
 
 MESES_REGEX = re.compile(r"^(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\s+20\d{2}$", re.IGNORECASE)
-# Empezamos por los modelos más rápidos y menos saturados
-MODELOS_CANDIDATOS = ["gemini-3.8-flash-lite", "gemini-3.8-flash", "gemini-3.0-flash"]
 
-class DiaMenu(BaseModel):
-    fecha: str
-    primero: str
-    segundo: str
-    postre: str
-    cena_titulo: str
-    cena_detalle: str
-    receta_url: str
+MESES_MAP = {
+    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4,
+    "mayo": 5, "junio": 6, "julio": 7, "agosto": 8,
+    "septiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12,
+}
+MESES_INV = {v: k.capitalize() for k, v in MESES_MAP.items()}
 
-class MenuMensual(BaseModel):
-    mes: str
-    dias: list[DiaMenu]
+BANCO_CENAS = {
+    "legumbres": [
+        ("Crema de calabacín y tostadas con queso fresco", "Ligera y digestiva tras comer legumbres al mediodía.", "https://www.directoalpaladar.com/recetas-de-sopas-y-cremas/crema-calabacin-receta-facil"),
+        ("Revuelto de champiñones y espárragos verdes", "Proteína suave con verdura de rápida digestión.", "https://www.directoalpaladar.com/recetas-de-huevos-y-tortillas/revuelto-esparragos-trigueros-champinones"),
+        ("Ensalada templada de tomate, aguacate y mozzarella", "Cena fresca en 10 minutos sin sobrecargar el estómago.", "https://www.directoalpaladar.com/recetas-de-ensaladas/ensalada-caprese-aguacate-receta"),
+    ],
+    "pasta_arroz": [
+        ("Tortilla francesa con espinacas y tomatitos cherry", "Aporta proteína tras los hidratos del mediodía.", "https://www.directoalpaladar.com/recetas-de-huevos-y-tortillas/tortilla-espinacas-receta-saludable"),
+        ("Salteado de brócoli, zanahoria y dados de tofu", "Verdura crujiente y proteína vegetal en 15 minutos.", "https://www.directoalpaladar.com/recetas-vegetarianas/salteado-tofu-verduras-salsa-soja"),
+        ("Pisto rápido de verduras con huevo poché", "Compensa con hortalizas el arroz o pasta de la comida.", "https://www.directoalpaladar.com/recetas-de-legumbres-y-verduras/pisto-manchego-tradicional-receta"),
+    ],
+    "verdura_patata": [
+        ("Tostas de hummus con pepino y semillas de sésamo", "Completa la proteína vegetal del día en 5 minutos.", "https://www.directoalpaladar.com/recetas-de-aperitivos/hummus-garbanzos-receta-facil"),
+        ("Quesadillas integrales de alubias negras y maíz", "Cena completa, saciante y lista en 12 minutos.", "https://www.directoalpaladar.com/recetas-vegetarianas/quesadillas-frijoles-negros-queso-receta"),
+        ("Sopa de fideos finos con huevo cocido y zanahoria", "Reconfortante y completa tras un mediodía ligero.", "https://www.directoalpaladar.com/recetas-de-sopas-y-cremas/sopa-fideos-verduras-receta"),
+    ],
+}
+
+def elegir_cena_equilibrada(primero: str, segundo: str, indice: int) -> tuple[str, str, str]:
+    texto = f"{primero} {segundo}".lower()
+    if any(k in texto for k in ["lenteja", "garbanzo", "alubia", "judía", "judia", "guisante"]):
+        grupo = BANCO_CENAS["legumbres"]
+    elif any(k in texto for k in ["macarron", "espagueti", "pasta", "arroz", "paella", "fideo", "espiral"]):
+        grupo = BANCO_CENAS["pasta_arroz"]
+    else:
+        grupo = BANCO_CENAS["verdura_patata"]
+    return grupo[indice % len(grupo)]
 
 def buscar_url_pdf() -> str | None:
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -59,44 +81,240 @@ def buscar_url_pdf() -> str | None:
 def calcular_hash(contenido: bytes) -> str:
     return hashlib.sha256(contenido).hexdigest()
 
-def extraer_texto_pdf(ruta_pdf: Path) -> str:
+def detectar_mes_y_anio(texto_completo: str) -> tuple[int, int]:
+    match = re.search(
+        r"\b(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b[\s/\-de]*?(20\d{2})",
+        texto_completo,
+        re.IGNORECASE,
+    )
+    if match:
+        mes = MESES_MAP[match.group(1).lower()]
+        anio = int(match.group(2))
+        return mes, anio
+    hoy = datetime.date.today()
+    return hoy.month, hoy.year
+
+def extraer_fragmentos_visuales(page) -> tuple[list[tuple[float, float, str]], float, float]:
+    w_raw = float(page.mediabox.width)
+    h_raw = float(page.mediabox.height)
+    rot = (page.rotation or 0) % 360
+
+    fragmentos = []
+    def visitor(text, cm, tm, font_dict, font_size):
+        t = re.sub(r"\s+", " ", text).strip()
+        if not t:
+            return
+        m = mult(tm, cm)
+        rx, ry = float(m[4]), float(m[5])
+
+        if rot == 90:
+            vx, vy = ry, w_raw - rx
+        elif rot == 180:
+            vx, vy = w_raw - rx, h_raw - ry
+        elif rot == 270:
+            vx, vy = h_raw - ry, rx
+        else:
+            vx, vy = rx, ry
+
+        fragmentos.append((vx, vy, t))
+
+    page.extract_text(visitor_text=visitor)
+    if rot in (90, 270):
+        return fragmentos, h_raw, w_raw
+    return fragmentos, w_raw, h_raw
+
+def kmeans_1d(valores: list[float], k: int = 5) -> list[float]:
+    """Encuentra exactamente k centros ordenados de menor a mayor en 1D."""
+    vals = sorted(valores)
+    if len(vals) <= k:
+        return vals
+    min_v, max_v = vals[0], vals[-1]
+    centros = [min_v + (i + 0.5) * (max_v - min_v) / k for i in range(k)]
+    for _ in range(25):
+        grupos = [[] for _ in range(k)]
+        for v in vals:
+            idx = min(range(k), key=lambda i: abs(v - centros[i]))
+            grupos[idx].append(v)
+        nuevos = []
+        for i in range(k):
+            if grupos[i]:
+                nuevos.append(sum(grupos[i]) / len(grupos[i]))
+            else:
+                nuevos.append(centros[i])
+        if max(abs(a - b) for a, b in zip(centros, nuevos)) < 0.1:
+            break
+        centros = nuevos
+    return sorted(centros)
+
+def parsear_calendario_5_columnas(page, mes: int, anio: int) -> list[dict]:
+    fragmentos, ancho, alto = extraer_fragmentos_visuales(page)
+
+    semanas_mes = [sem[:5] for sem in calendar.monthcalendar(anio, mes) if any(d != 0 for d in sem[:5])]
+    num_semanas = len(semanas_mes)
+
+    dia_a_celda: dict[int, tuple[int, int]] = {}
+    for fila_idx, sem in enumerate(semanas_mes):
+        for col_idx, dia_num in enumerate(sem):
+            if dia_num != 0:
+                dia_a_celda[dia_num] = (fila_idx, col_idx)
+
+    # 1. Límites Y de la tabla
+    dias_cabecera = {"lunes": 0, "martes": 1, "miércoles": 2, "miercoles": 2, "jueves": 3, "viernes": 4}
+    y_cabeceras = [y for _, y, t in fragmentos if t.lower().strip() in dias_cabecera]
+    y_techo_tabla = (min(y_cabeceras) - 4.0) if y_cabeceras else (alto * 0.85)
+
+    ys_pie = [
+        y for _, y, t in fragmentos
+        if any(k in t.lower() for k in ["este menú ha sido", "utilizamos para", "918729230", "enasui, s.l.", "reglamento (ue)"])
+    ]
+    y_limite_pie = (max(ys_pie) + 3.0) if ys_pie else (alto * 0.14)
+
+    textos_tabla = [(x, y, t) for x, y, t in fragmentos if y_limite_pie < y < y_techo_tabla]
+    if not textos_tabla:
+        return []
+
+    # 2. Detectar los 5 centros X reales de las columnas mediante K-means sobre los inicios de texto de los platos
+    xs_platos = [
+        x for x, y, t in textos_tabla
+        if not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
+        and not re.match(r"^(Kcal|Prot|Lip|HC):", t, re.IGNORECASE)
+    ]
+    centros_col = kmeans_1d(xs_platos, 5)
+    # Si por alguna razón K-means juntó 2 columnas, forzar 5 centros equidistantes entre min y max reales
+    if len(centros_col) < 5 or min(centros_col[i+1] - centros_col[i] for i in range(4)) < 45.0:
+        min_x, max_x = min(xs_platos), max(xs_platos)
+        centros_col = [min_x + i * (max_x - min_x) / 4.0 for i in range(5)]
+
+    # 3. Detectar los centros Y reales de las filas de semanas mediante K-means sobre las Y de los platos
+    ys_platos = [
+        y for x, y, t in textos_tabla
+        if not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
+    ]
+    # Ordenar centros_fila de arriba (mayor Y) a abajo (menor Y)
+    centros_fila = sorted(kmeans_1d(ys_platos, num_semanas), reverse=True)
+
+    # 4. Asignar cada fragmento a su celda (fila, col) más cercana en (X, Y)
+    celdas: dict[int, list[tuple[float, float, str]]] = {d: [] for d in dia_a_celda}
+
+    for x, y, t in textos_tabla:
+        if re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE):
+            continue
+        if t.lower() in dias_cabecera:
+            continue
+
+        c_elegida = min(range(5), key=lambda c: abs(centros_col[c] - x))
+        f_elegida = min(range(num_semanas), key=lambda f: abs(centros_fila[f] - y))
+
+        dia_num = semanas_mes[f_elegida][c_elegida]
+        if dia_num != 0:
+            celdas[dia_num].append((x, y, t))
+
+    # 5. Limpiar platos y postres de cada día
+    dias_extraidos = []
+    for dia_num, items in sorted(celdas.items()):
+        if not items:
+            continue
+
+        fecha_dt = datetime.date(anio, mes, dia_num)
+        items.sort(key=lambda it: (-round(it[1], 1), it[0]))
+
+        # Unir solo fragmentos en la misma línea horizontal exacta (diferencia Y < 1.5pt)
+        lineas = []
+        for x, y, t in items:
+            if lineas and abs(lineas[-1][0] - y) < 1.5:
+                lineas[-1] = (lineas[-1][0], f"{lineas[-1][1]} {t}")
+            else:
+                lineas.append((y, t))
+
+        limpias = []
+        es_festivo = False
+        for _, linea in lineas:
+            upper = linea.upper()
+            if any(k in upper for k in ["CERRADO", "FESTIVIDAD", "ALMUDENA", "NO LECTIVO", "VACACIONES"]):
+                es_festivo = True
+                break
+            if re.search(r"(Kcal|Prot|Lip|HC|Departamento|Enasui|Reglamento|alérgenos|Agricultura|Neurosaludables|Certificaciones|Concienciados|Estándar|Utilizamos|teléfono|918729230|página WEB|elaboración|2610104|COAPRA|IVAC|GLUTEN|Alimentos de|Responsable)", linea, re.IGNORECASE):
+                continue
+            linea_clean = re.sub(r"^[\.\*\-\•\s]+", "", linea).strip()
+            if len(linea_clean) > 2:
+                limpias.append(linea_clean)
+
+        if es_festivo or not limpias:
+            continue
+
+        postre = "Fruta de temporada"
+        platos = []
+        for l in limpias:
+            if any(p in l.lower() for p in ["fruta", "yogur", "natillas", "flan", "lácteo", "lacteo"]):
+                postre = l
+            else:
+                platos.append(l)
+
+        platos_unidos = []
+        for p in platos:
+            if platos_unidos and (platos_unidos[-1].endswith(("y", "con", "de", "al", "a la", "y pimenton", "y pimentón")) or p[0].islower()):
+                platos_unidos[-1] = f"{platos_unidos[-1]} {p}"
+            else:
+                platos_unidos.append(p)
+
+        primero = platos_unidos[0] if len(platos_unidos) >= 1 else "Primer plato vegetariano"
+        segundo = " · ".join(platos_unidos[1:]) if len(platos_unidos) >= 2 else "Guarnición vegetal"
+
+        dias_extraidos.append({
+            "fecha": fecha_dt.strftime("%Y-%m-%d"),
+            "primero": primero,
+            "segundo": segundo,
+            "postre": postre,
+        })
+
+    return dias_extraidos
+
+def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url_origen: str = "Subido manualmente por Telegram") -> dict:
+    contenido_bytes = ruta_pdf.read_bytes()
+    nuevo_hash = calcular_hash(contenido_bytes)
+
     reader = PdfReader(str(ruta_pdf))
-    paginas = []
-    for i, page in enumerate(reader.pages, start=1):
-        texto = page.extract_text() or ""
-        paginas.append(f"--- PÁGINA {i} ---\n{texto}")
-    return "\n\n".join(paginas)
+    textos_paginas = [(i, p, p.extract_text() or "") for i, p in enumerate(reader.pages)]
+    todo_texto = "\n".join(t for _, _, t in textos_paginas)
+    mes, anio = detectar_mes_y_anio(todo_texto)
 
-def generar_con_rotacion(client: genai.Client, contenido_prompt: list) -> str:
-    rondas_espera = [0, 15, 45]  # Primera pasada inmediata entre todos los modelos
+    pagina_objetivo = reader.pages[0]
+    for _, page, txt in textos_paginas:
+        if "ovolactovegetariano" in txt.lower() or "vegetariano" in txt.lower():
+            pagina_objetivo = page
+            break
 
-    for ronda, pausa_ronda in enumerate(rondas_espera, start=1):
-        if pausa_ronda > 0:
-            print(f"Todos los modelos saturados. Esperando {pausa_ronda}s antes de la ronda {ronda}...")
-            time.sleep(pausa_ronda)
+    dias_base = parsear_calendario_5_columnas(pagina_objetivo, mes, anio)
+    if not dias_base:
+        raise ValueError("No se pudieron detectar celdas de días en el PDF.")
 
-        for modelo in MODELOS_CANDIDATOS:
-            try:
-                print(f"Probando con {modelo} (ronda {ronda}/{len(rondas_espera)})...")
-                response = client.models.generate_content(
-                    model=modelo,
-                    contents=contenido_prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=MenuMensual,
-                        temperature=0.2,
-                    ),
-                )
-                return response.text
-            except (ServerError, ClientError) as e:
-                codigo = getattr(e, "code", None)
-                if codigo in (503, 500, 429, 404):
-                    print(f"↳ {modelo} no disponible ({codigo}), saltando al siguiente modelo...")
-                    time.sleep(2)
-                    continue
-                raise
+    dias_completos = []
+    for idx, d in enumerate(dias_base):
+        titulo, detalle, url = elegir_cena_equilibrada(d["primero"], d["segundo"], idx)
+        dias_completos.append({
+            "fecha": d["fecha"],
+            "primero": d["primero"],
+            "segundo": d["segundo"],
+            "postre": d["postre"],
+            "cena_titulo": titulo,
+            "cena_detalle": detalle,
+            "receta_url": url,
+        })
 
-    raise RuntimeError("No se pudo procesar el menú tras probar todos los modelos disponibles.")
+    mes_nombre = f"{MESES_INV[mes]} {anio}"
+    resultado = {
+        "mes": mes_nombre,
+        "centro": nombre_centro,
+        "hash_pdf": nuevo_hash,
+        "url_origen": url_origen,
+        "dias": dias_completos,
+    }
+
+    with open(ruta_json, "w", encoding="utf-8") as f:
+        json.dump(resultado, f, ensure_ascii=False, indent=2)
+
+    print(f"[{nombre_centro}] Menú procesado localmente: {mes_nombre} ({len(dias_completos)} días).")
+    return resultado
 
 def actualizar_menu_si_procede() -> bool:
     url_pdf = buscar_url_pdf()
@@ -108,51 +326,22 @@ def actualizar_menu_si_procede() -> bool:
     resp_pdf.raise_for_status()
     nuevo_hash = calcular_hash(resp_pdf.content)
 
-    if ARCHIVO_JSON.exists():
-        with open(ARCHIVO_JSON, "r", encoding="utf-8") as f:
+    if ARCHIVO_JSON_ELRASO.exists():
+        with open(ARCHIVO_JSON_ELRASO, "r", encoding="utf-8") as f:
             datos_actuales = json.load(f)
             if datos_actuales.get("hash_pdf") == nuevo_hash:
-                print("El menú no ha cambiado.")
+                print("El menú de El Raso no ha cambiado.")
                 return False
 
-    with open(ARCHIVO_PDF, "wb") as f:
+    with open(ARCHIVO_PDF_ELRASO, "wb") as f:
         f.write(resp_pdf.content)
 
-    texto_pdf = extraer_texto_pdf(ARCHIVO_PDF)
-    client = genai.Client()
-
-    prompt = (
-        "Analiza el texto extraído de este menú escolar mensual (incluye varias hojas de alergias y dietas especiales). "
-        "Localiza específicamente la sección correspondiente al menú OVOLACTOVEGETARIANO o VEGETARIANO. "
-        "Extrae únicamente los días lectivos de ese menú vegetariano. Para cada día:\n"
-        "1. fecha: fecha exacta en formato YYYY-MM-DD.\n"
-        "2. primero: primer plato del menú vegetariano.\n"
-        "3. segundo: segundo plato con guarnición.\n"
-        "4. postre: postre del día.\n"
-        "5. cena_titulo: nombre corto de una cena vegetariana sencilla.\n"
-        "6. cena_detalle: breve explicación de 1-2 líneas sobre cómo prepararla en menos de 20 min y por qué equilibra la comida.\n"
-        "7. receta_url: enlace directo a una receta vegetariana sencilla en español."
-    )
-
-    # Si el PDF es un escaneo sin capa de texto, enviamos el archivo; si tiene texto, enviamos solo el texto
-    if len(texto_pdf.strip()) > 200:
-        contenido = [prompt, f"CONTENIDO DEL PDF:\n{texto_pdf}"]
-    else:
-        archivo_subido = client.files.upload(file=str(ARCHIVO_PDF))
-        contenido = [archivo_subido, prompt]
-
-    texto_json = generar_con_rotacion(client, contenido)
-    resultado = json.loads(texto_json)
-    resultado["hash_pdf"] = nuevo_hash
-    resultado["url_origen"] = url_pdf
-
-    with open(ARCHIVO_JSON, "w", encoding="utf-8") as f:
-        json.dump(resultado, f, ensure_ascii=False, indent=2)
-
-    print(f"Menú actualizado correctamente ({resultado.get('mes')}).")
+    procesar_pdf_a_json(ARCHIVO_PDF_ELRASO, ARCHIVO_JSON_ELRASO, "CEIP El Raso", url_pdf)
     return True
 
 if __name__ == "__main__":
-    from dotenv import load_dotenv
-    load_dotenv()
+    if ARCHIVO_PDF_LOSCANOS.exists():
+        res = procesar_pdf_a_json(ARCHIVO_PDF_LOSCANOS, ARCHIVO_JSON_LOSCANOS, "Los Caños")
+        for d in res["dias"]:
+            print(f"{d['fecha']}: {d['primero']} | {d['segundo']} | {d['postre']}")
     actualizar_menu_si_procede()
