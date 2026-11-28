@@ -34,6 +34,8 @@ menu_escolar_bot/
     ├── elraso.json
     ├── loscanos.pdf
     └── loscanos.json
+```
+
 🚀 Instalación y despliegue
 1. Clonar el repositorio y crear el entorno virtual
 Bash
