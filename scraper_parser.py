@@ -2,17 +2,25 @@ import os
 import re
 import time
 import json
+import socket
 import hashlib
 import calendar
 import datetime
 from pathlib import Path
 import requests
+import urllib3.util.connection as urllib3_cn
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 from pypdf import PdfReader, mult
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+
+# Forzar IPv4 para evitar cuelgues de negociación IPv6 en Raspberry Pi
+def _allowed_gai_family():
+    return socket.AF_INET
+
+urllib3_cn.allowed_gai_family = _allowed_gai_family
 
 BASE_DIR = Path(__file__).resolve().parent
 MENUS_DIR = BASE_DIR / "menus"
@@ -53,18 +61,15 @@ BANCO_CENAS = {
     ],
 }
 
-class DiaMenuIA(BaseModel):
+class DiaMenuBasico(BaseModel):
     fecha: str
     primero: str
     segundo: str
     postre: str
-    cena_titulo: str
-    cena_detalle: str
-    receta_url: str
 
-class MenuMensualIA(BaseModel):
+class MenuMensualBasico(BaseModel):
     mes: str
-    dias: list[DiaMenuIA]
+    dias: list[DiaMenuBasico]
 
 def elegir_cena_equilibrada(primero: str, segundo: str, indice: int) -> tuple[str, str, str]:
     texto = f"{primero} {segundo}".lower()
@@ -279,7 +284,7 @@ def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
     return dias_extraidos
 
 # ==========================================
-# 2. PARSER CON IA (CEIP EL RASO)
+# 2. PARSER CON IA LIGERA (CEIP EL RASO)
 # ==========================================
 
 def extraer_texto_elraso(ruta_pdf: Path) -> str:
@@ -289,69 +294,74 @@ def extraer_texto_elraso(ruta_pdf: Path) -> str:
         texto = page.extract_text() or ""
         if texto.strip():
             paginas.append(f"--- PÁGINA {i} ---\n{texto}")
-    # Priorizar las páginas donde aparece menú vegetariano si el PDF tiene muchas hojas de alergias
     veg = [p for p in paginas if "vegetarian" in p.lower()]
     return "\n\n".join(veg if veg else paginas)
 
 def procesar_elraso_con_ia(ruta_pdf: Path, nuevo_hash: str, nombre_centro: str, url_origen: str) -> dict:
     texto_pdf = extraer_texto_elraso(ruta_pdf)
-    client = genai.Client(http_options=types.HttpOptions(timeout=35_000))
+    client = genai.Client(http_options=types.HttpOptions(timeout=18_000))
 
     prompt = (
-        f"Analiza el texto extraído del PDF del menú escolar de '{nombre_centro}'. "
+        f"Extrae el menú escolar mensual de '{nombre_centro}'. "
         "Si hay varias dietas/alergias, extrae ÚNICAMENTE el menú OVOLACTOVEGETARIANO o VEGETARIANO. "
-        "Para cada día lectivo devuelve:\n"
-        "- fecha: formato YYYY-MM-DD (deduce mes y año del encabezado)\n"
-        "- primero: primer plato limpio\n"
-        "- segundo: segundo plato limpio\n"
-        "- postre: postre limpio\n"
-        "- cena_titulo: nombre corto de una cena vegetariana complementaria\n"
-        "- cena_detalle: 1 frase corta (máx 12 palabras) de preparación rápida\n"
-        "- receta_url: enlace directo a una receta vegetariana sencilla en español"
+        "Devuelve mes y cada día lectivo con fecha (YYYY-MM-DD), primero, segundo y postre limpios."
     )
 
     if len(texto_pdf.strip()) > 100:
-        print(f"[{nombre_centro}] Enviando texto de página vegetariana a IA ({len(texto_pdf)} caracteres)...")
+        print(f"[{nombre_centro}] Enviando texto compacto a IA ({len(texto_pdf)} chars)...")
         contenido = [prompt, texto_pdf]
     else:
-        print(f"[{nombre_centro}] PDF sin texto extraíble, enviando bytes a IA...")
+        print(f"[{nombre_centro}] PDF sin texto extraíble, enviando bytes...")
         parte_pdf = types.Part.from_bytes(data=ruta_pdf.read_bytes(), mime_type="application/pdf")
         contenido = [parte_pdf, prompt]
 
     config_rapida = types.GenerateContentConfig(
         response_mime_type="application/json",
-        response_schema=MenuMensualIA,
+        response_schema=MenuMensualBasico,
         temperature=0.1,
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
     )
 
     texto_json = None
-    for ronda in (1, 2):
-        for modelo in MODELOS_ACTIVOS:
-            inicio = time.time()
-            try:
-                print(f"Analizando {nombre_centro} con {modelo} (ronda {ronda}/2)...")
-                response = client.models.generate_content(
-                    model=modelo,
-                    contents=contenido,
-                    config=config_rapida,
-                )
-                print(f"✓ Completado con {modelo} en {time.time() - inicio:.1f}s")
-                texto_json = response.text
-                break
-            except Exception as e:
-                print(f"↳ {modelo} falló tras {time.time() - inicio:.1f}s ({type(e).__name__}), saltando...")
-                time.sleep(0.5)
-        if texto_json:
+    for modelo in MODELOS_ACTIVOS:
+        inicio = time.time()
+        try:
+            print(f"Analizando {nombre_centro} con {modelo}...")
+            response = client.models.generate_content(
+                model=modelo,
+                contents=contenido,
+                config=config_rapida,
+            )
+            print(f"✓ Completado con {modelo} en {time.time() - inicio:.1f}s")
+            texto_json = response.text
             break
+        except Exception as e:
+            print(f"↳ {modelo} falló tras {time.time() - inicio:.1f}s ({type(e).__name__}: {e}), saltando...")
 
     if not texto_json:
-        raise RuntimeError("No se pudo completar el análisis de El Raso con los modelos disponibles.")
+        raise RuntimeError("No se pudo completar el análisis de El Raso.")
 
-    resultado = json.loads(texto_json)
-    resultado["hash_pdf"] = nuevo_hash
-    resultado["url_origen"] = url_origen
-    resultado["centro"] = nombre_centro
-    return resultado
+    datos_base = json.loads(texto_json)
+    dias_completos = []
+    for idx, d in enumerate(datos_base.get("dias", [])):
+        titulo, detalle, url = elegir_cena_equilibrada(d["primero"], d["segundo"], idx)
+        dias_completos.append({
+            "fecha": d["fecha"],
+            "primero": d["primero"],
+            "segundo": d["segundo"],
+            "postre": d["postre"],
+            "cena_titulo": titulo,
+            "cena_detalle": detalle,
+            "receta_url": url,
+        })
+
+    return {
+        "mes": datos_base.get("mes", ""),
+        "centro": nombre_centro,
+        "hash_pdf": nuevo_hash,
+        "url_origen": url_origen,
+        "dias": dias_completos,
+    }
 
 # ==========================================
 # 3. PUNTO DE ENTRADA UNIFICADO
@@ -361,7 +371,6 @@ def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url
     contenido_bytes = ruta_pdf.read_bytes()
     nuevo_hash = calcular_hash(contenido_bytes)
 
-    # Si es El Raso, usar el flujo con IA
     if "raso" in nombre_centro.lower():
         resultado = procesar_elraso_con_ia(ruta_pdf, nuevo_hash, nombre_centro, url_origen)
         with open(ruta_json, "w", encoding="utf-8") as f:
@@ -369,7 +378,6 @@ def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url
         print(f"[{nombre_centro}] Menú actualizado con IA: {resultado.get('mes')} ({len(resultado.get('dias', []))} días).")
         return resultado
 
-    # Si es Los Caños, usar el parser geométrico local instantáneo
     reader = PdfReader(str(ruta_pdf))
     textos_paginas = [(i, p, p.extract_text() or "") for i, p in enumerate(reader.pages)]
     todo_texto = "\n".join(t for _, _, t in textos_paginas)
@@ -414,12 +422,13 @@ def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url
     return resultado
 
 def actualizar_menu_si_procede() -> bool:
+    t0 = time.time()
     url_pdf = buscar_url_pdf()
     if not url_pdf:
         print("No se encontró ningún enlace de mes en la web.")
         return False
 
-    resp_pdf = requests.get(url_pdf, timeout=20)
+    resp_pdf = requests.get(url_pdf, timeout=15)
     resp_pdf.raise_for_status()
     nuevo_hash = calcular_hash(resp_pdf.content)
 
@@ -427,19 +436,19 @@ def actualizar_menu_si_procede() -> bool:
         with open(ARCHIVO_JSON_ELRASO, "r", encoding="utf-8") as f:
             datos_actuales = json.load(f)
             if datos_actuales.get("hash_pdf") == nuevo_hash:
-                print("El menú de El Raso no ha cambiado.")
+                print(f"El menú de El Raso no ha cambiado ({time.time() - t0:.1f}s).")
                 return False
 
     with open(ARCHIVO_PDF_ELRASO, "wb") as f:
         f.write(resp_pdf.content)
 
     procesar_pdf_a_json(ARCHIVO_PDF_ELRASO, ARCHIVO_JSON_ELRASO, "CEIP El Raso", url_pdf)
+    print(f"Proceso total completado en {time.time() - t0:.1f}s.")
     return True
 
 if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
-    rm_json = ARCHIVO_JSON_ELRASO.exists()
-    if rm_json:
+    if ARCHIVO_JSON_ELRASO.exists():
         ARCHIVO_JSON_ELRASO.unlink()
     actualizar_menu_si_procede()
