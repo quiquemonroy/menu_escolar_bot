@@ -106,11 +106,6 @@ sudo systemctl enable --now bot-comedor.service
 | `/start` | Abre el panel principal interactivo |
 | `/ayuda` | Muestra la guía de uso y carga de PDFs |
 | `/logout` | Cierra la sesión, elimina el usuario de `usuarios.json` y desactiva sus avisos |
-| EOF |  |
-
-git add README.md
-git commit -m "Añadir documentación completa en README.md"
-git push origin main as
 
 ```
 
