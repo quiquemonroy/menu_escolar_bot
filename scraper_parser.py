@@ -7,18 +7,13 @@ import hashlib
 import calendar
 import datetime
 from pathlib import Path
-import httpx
 import pytz
 import requests
 import urllib3.util.connection as urllib3_cn
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 from pypdf import PdfReader, mult
-from google import genai
-from google.genai import types
-from pydantic import BaseModel
 
-# Forzar IPv4 en requests y urllib3
 def _allowed_gai_family():
     return socket.AF_INET
 
@@ -37,7 +32,6 @@ ARCHIVO_JSON_LOSCANOS = MENUS_DIR / "loscanos.json"
 ARCHIVO_PDF_LOSCANOS = MENUS_DIR / "loscanos.pdf"
 
 MESES_REGEX = re.compile(r"^(ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)\s+20\d{2}$", re.IGNORECASE)
-MODELOS_ACTIVOS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.6-flash"]
 
 MESES_MAP = {
     "enero": 1, "febrero": 2, "marzo": 3, "abril": 4,
@@ -63,16 +57,6 @@ BANCO_CENAS = {
         ("Sopa de fideos finos con huevo cocido y zanahoria", "Reconfortante y completa tras un mediodía ligero.", "https://www.directoalpaladar.com/recetas-de-sopas-y-cremas/sopa-fideos-verduras-receta"),
     ],
 }
-
-class DiaMenuBasico(BaseModel):
-    fecha: str
-    primero: str
-    segundo: str
-    postre: str
-
-class MenuMensualBasico(BaseModel):
-    mes: str
-    dias: list[DiaMenuBasico]
 
 def elegir_cena_equilibrada(primero: str, segundo: str, indice: int) -> tuple[str, str, str]:
     texto = f"{primero} {segundo}".lower()
@@ -121,69 +105,6 @@ def detectar_mes_y_anio(texto_completo: str) -> tuple[int, int]:
     hoy = datetime.date.today()
     return hoy.month, hoy.year
 
-def formatear_error_gemini(errores_por_modelo: list[tuple[str, str, float]]) -> str:
-    """Construye un informe detallado de errores y calcula la hora exacta de reinicio si hay 429."""
-    ahora = datetime.datetime.now(ZONA_HORARIA)
-    segundos_espera_min: float | None = None
-    lineas_detalle = []
-
-    for modelo, err_txt, duracion in errores_por_modelo:
-        # Extraer segundos de espera desde retryDelay ('39790s') o 'Please retry in 11h3m10s'
-        m_sec = re.search(r"retryDelay['\"]?:\s*['\"]?(\d+(?:\.\d+)?)s", err_txt)
-        if m_sec:
-            segs = float(m_sec.group(1))
-            if segundos_espera_min is None or segs < segundos_espera_min:
-                segundos_espera_min = segs
-        else:
-            m_hms = re.search(r"Please retry in\s*(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s", err_txt)
-            if m_hms:
-                h = int(m_hms.group(1) or 0)
-                m = int(m_hms.group(2) or 0)
-                s = float(m_hms.group(3) or 0)
-                segs = h * 3600 + m * 60 + s
-                if segundos_espera_min is None or segs < segundos_espera_min:
-                    segundos_espera_min = segs
-
-        # Extraer motivo limpio de la API
-        m_msg = re.search(r"['\"]message['\"]:\s*['\"]([^'\"]+)['\"]", err_txt)
-        if m_msg:
-            motivo = m_msg.group(1).split("\\n")[0]
-        else:
-            motivo = err_txt.splitlines()[0][:180]
-
-        lineas_detalle.append(f"• {modelo} ({duracion:.1f}s): {motivo}")
-
-    bloque_reintento = ""
-    if segundos_espera_min is not None:
-        hora_disponible = ahora + datetime.timedelta(seconds=segundos_espera_min)
-        horas_rest = int(segundos_espera_min // 3600)
-        mins_rest = int((segundos_espera_min % 3600) // 60)
-        segs_rest = int(segundos_espera_min % 60)
-
-        partes_tiempo = []
-        if horas_rest:
-            partes_tiempo.append(f"{horas_rest}h")
-        if mins_rest:
-            partes_tiempo.append(f"{mins_rest}m")
-        if not horas_rest:
-            partes_tiempo.append(f"{segs_rest}s")
-
-        dia_txt = "hoy" if hora_disponible.date() == ahora.date() else f"mañana ({hora_disponible.strftime('%d/%m')})"
-        bloque_reintento = (
-            f"\n⏳ Cuota/tiempo excedido. Podrás volver a intentarlo {dia_txt} a las "
-            f"{hora_disponible.strftime('%H:%M:%S')} (dentro de {' '.join(partes_tiempo)}).\n"
-        )
-
-    return (
-        "No se pudo completar el análisis con la IA.\n"
-        f"{bloque_reintento}\n"
-        "Detalle por modelo:\n" + "\n".join(lineas_detalle)
-    )
-
-# ==========================================
-# 1. PARSER GEOMÉTRICO LOCAL (LOS CAÑOS)
-# ==========================================
-
 def extraer_fragmentos_visuales(page) -> tuple[list[tuple[float, float, str]], float, float]:
     w_raw = float(page.mediabox.width)
     h_raw = float(page.mediabox.height)
@@ -230,6 +151,37 @@ def kmeans_1d(valores: list[float], k: int = 5) -> list[float]:
         centros = nuevos
     return sorted(centros)
 
+def limpiar_celda_bilingue(lineas_raw: list[str]) -> list[str]:
+    """Une el bloque de texto de una celda, elimina la traducción tras '/' y limpia alérgenos y PAN."""
+    texto_celda = " ".join(lineas_raw)
+    # Eliminar códigos de alérgenos entre paréntesis: (1T), (12), (1,6T,10T,11T)
+    texto_celda = re.sub(r"\([0-9T,\s]+\)", "", texto_celda)
+    trozos = texto_celda.split("/")
+    limpias = []
+    for idx, trozo in enumerate(trozos):
+        t = trozo.strip()
+        if idx > 0:
+            # Ignorar el trozo final de "- PAN/Bread" o "- PAN INTEGRAL/Whole wheat bread"
+            if re.match(r"^(Bread|Whole\s+wheat\s+bread)\b", t, re.IGNORECASE):
+                continue
+            m_mayus = re.search(r"([A-ZÁÉÍÓÚÑ]{3,}(?:\s+[A-ZÁÉÍÓÚÑ0-9\(\),\-\.]+)*)", t)
+            if m_mayus:
+                t = t[m_mayus.start():].strip()
+            else:
+                continue
+        # Quitar sufijos "- PAN" o "- PAN INTEGRAL"
+        t = re.sub(r"\s*-\s*PAN(\s+INTEGRAL)?\s*$", "", t, flags=re.IGNORECASE)
+        t = re.sub(r"^[\.\*\-\•\s]+", "", t).strip()
+        if not t or re.fullmatch(r"PAN(\s+INTEGRAL)?", t, re.IGNORECASE):
+            continue
+        # Si tras un paréntesis descriptivo empieza otro plato en MAYÚSCULAS (ej: "...y pimiento) TORTILLA FRANCESA"), dividirlo
+        subpartes = re.split(r"(?<=\))\s+(?=[A-ZÁÉÍÓÚÑ]{3,})", t)
+        for sp_item in subpartes:
+            sp_clean = sp_item.strip()
+            if len(sp_clean) > 2:
+                limpias.append(sp_clean)
+    return limpias
+
 def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
     fragmentos, ancho, alto = extraer_fragmentos_visuales(page)
 
@@ -242,51 +194,110 @@ def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
             if dia_num != 0:
                 dia_a_celda[dia_num] = (fila_idx, col_idx)
 
-    dias_cabecera = {"lunes": 0, "martes": 1, "miércoles": 2, "miercoles": 2, "jueves": 3, "viernes": 4}
-    y_cabeceras = [y for _, y, t in fragmentos if t.lower().strip() in dias_cabecera]
-    y_techo_tabla = (min(y_cabeceras) - 4.0) if y_cabeceras else (alto * 0.85)
+    # 1. Techo de la tabla (cabecera LUNES..VIERNES)
+    dias_cabecera_palabras = {"lunes", "martes", "miércoles", "miercoles", "jueves", "viernes"}
+    y_cabeceras = [
+        y for _, y, t in fragmentos
+        if t.split("/")[0].lower().strip() in dias_cabecera_palabras
+    ]
+    y_techo_tabla = (min(y_cabeceras) - 4.0) if y_cabeceras else (alto * 0.88)
 
+    # 2. Pie legal
     ys_pie = [
         y for _, y, t in fragmentos
-        if any(k in t.lower() for k in ["este menú ha sido", "utilizamos para", "918729230", "enasui, s.l.", "reglamento (ue)"])
+        if any(k in t.lower() for k in [
+            "este menú ha sido", "utilizamos para", "918729230",
+            "enasui, s.l.", "reglamento (ue)", "la fruta podrá variar"
+        ])
     ]
-    y_limite_pie = (max(ys_pie) + 3.0) if ys_pie else (alto * 0.14)
+    y_limite_pie = (max(ys_pie) + 2.0) if ys_pie else (alto * 0.05)
 
-    textos_tabla = [(x, y, t) for x, y, t in fragmentos if y_limite_pie < y < y_techo_tabla]
-    if not textos_tabla:
-        return []
+    # 3. Columnas X usando las 5 cabeceras (o K-means sobre textos)
+    anclas_col: dict[int, list[float]] = {c: [] for c in range(5)}
+    mapa_dias = {"lunes": 0, "martes": 1, "miércoles": 2, "miercoles": 2, "jueves": 3, "viernes": 4}
+    for x, y, t in fragmentos:
+        base_dia = t.split("/")[0].lower().strip()
+        if base_dia in mapa_dias:
+            anclas_col[mapa_dias[base_dia]].append(x)
 
-    xs_platos = [
-        x for x, y, t in textos_tabla
-        if not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
-        and not re.match(r"^(Kcal|Prot|Lip|HC):", t, re.IGNORECASE)
-    ]
-    centros_col = kmeans_1d(xs_platos, 5)
-    if len(centros_col) < 5 or min(centros_col[i+1] - centros_col[i] for i in range(4)) < 45.0:
-        min_x, max_x = min(xs_platos), max(xs_platos)
-        centros_col = [min_x + i * (max_x - min_x) / 4.0 for i in range(5)]
+    if all(anclas_col[c] for c in range(5)):
+        centros_col = [sum(anclas_col[c]) / len(anclas_col[c]) for c in range(5)]
+    else:
+        xs_platos = [
+            x for x, y, t in fragmentos
+            if y_limite_pie < y < y_techo_tabla
+            and not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
+        ]
+        centros_col = kmeans_1d(xs_platos, 5)
+        if len(centros_col) < 5 or min(centros_col[i+1] - centros_col[i] for i in range(4)) < 45.0:
+            min_x, max_x = min(xs_platos), max(xs_platos)
+            centros_col = [min_x + i * (max_x - min_x) / 4.0 for i in range(5)]
 
-    ys_platos = [
-        y for x, y, t in textos_tabla
-        if not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
-    ]
-    centros_fila = sorted(kmeans_1d(ys_platos, num_semanas), reverse=True)
+    limites_x = [(centros_col[i] + centros_col[i + 1]) / 2.0 for i in range(4)]
 
+    # 4. Filas Y exactas usando las barras de "Kcal" (borde inferior de cada semana en El Raso)
+    ys_kcal = sorted(
+        {round(y, 1) for _, y, t in fragmentos if re.search(r"\bKcal\b", t, re.IGNORECASE) and y_limite_pie < y < y_techo_tabla},
+        reverse=True,
+    )
+    # Agrupar ys_kcal cercanas (< 5pt)
+    barras_kcal = []
+    for yk in ys_kcal:
+        if not barras_kcal or abs(barras_kcal[-1] - yk) > 8.0:
+            barras_kcal.append(yk)
+
+    if len(barras_kcal) >= num_semanas:
+        # Cada barra_kcal[f] marca el suelo de la semana f; subimos 3pt para cortar justo encima de esa barra
+        limites_y = [barras_kcal[f] + 3.0 for f in range(num_semanas - 1)]
+    else:
+        # Fallback para Los Caños (que usa "- Día X -" en la parte superior de cada celda)
+        anclas_fila: dict[int, list[float]] = {f: [] for f in range(num_semanas)}
+        for x, y, t in fragmentos:
+            if not (y_limite_pie < y < y_techo_tabla):
+                continue
+            m = re.search(r"D[íi]a\s*(\d{1,2})", t, re.IGNORECASE)
+            if not m and re.fullmatch(r"[-\s]*(\d{1,2})[-\s]*", t):
+                m = re.search(r"(\d{1,2})", t)
+            if m:
+                d = int(m.group(1))
+                if d in dia_a_celda:
+                    f_idx, _ = dia_a_celda[d]
+                    anclas_fila[f_idx].append(y)
+
+        ys_platos = [
+            y for x, y, t in fragmentos
+            if y_limite_pie < y < y_techo_tabla
+            and not re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE)
+        ]
+        centros_fila = sorted(kmeans_1d(ys_platos, num_semanas), reverse=True)
+        limites_y = [(centros_fila[f] + centros_fila[f + 1]) / 2.0 for f in range(num_semanas - 1)]
+
+    # 5. Asignar fragmentos a su celda (fila, col)
     celdas: dict[int, list[tuple[float, float, str]]] = {d: [] for d in dia_a_celda}
 
-    for x, y, t in textos_tabla:
-        if re.fullmatch(r"[-\s]*(D[íi]a)?\s*\d{0,2}[-\s]*", t, re.IGNORECASE):
+    for x, y, t in fragmentos:
+        if y >= y_techo_tabla or y <= y_limite_pie:
             continue
-        if t.lower() in dias_cabecera:
+        if re.fullmatch(r"[-\s]*(D[íi]a)?(?:\s*\d{1,2})+[-\s]*", t, re.IGNORECASE):
+            continue
+        if t.split("/")[0].lower().strip() in dias_cabecera_palabras:
+            continue
+        if len(t) == 1:
             continue
 
-        c_elegida = min(range(5), key=lambda c: abs(centros_col[c] - x))
-        f_elegida = min(range(num_semanas), key=lambda f: abs(centros_fila[f] - y))
+        c_elegida = 0
+        while c_elegida < 4 and x > limites_x[c_elegida]:
+            c_elegida += 1
+
+        f_elegida = 0
+        while f_elegida < num_semanas - 1 and y < limites_y[f_elegida]:
+            f_elegida += 1
 
         dia_num = semanas_mes[f_elegida][c_elegida]
         if dia_num != 0:
             celdas[dia_num].append((x, y, t))
 
+    # 6. Limpiar y estructurar cada día
     dias_extraidos = []
     for dia_num, items in sorted(celdas.items()):
         if not items:
@@ -297,38 +308,57 @@ def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
 
         lineas = []
         for x, y, t in items:
-            if lineas and abs(lineas[-1][0] - y) < 1.5:
+            if lineas and abs(lineas[-1][0] - y) < 1.8:
                 lineas[-1] = (lineas[-1][0], f"{lineas[-1][1]} {t}")
             else:
                 lineas.append((y, t))
 
-        limpias = []
+        filtradas = []
         es_festivo = False
+        tiene_slash = False
         for _, linea in lineas:
             upper = linea.upper()
-            if any(k in upper for k in ["CERRADO", "FESTIVIDAD", "ALMUDENA", "NO LECTIVO", "VACACIONES"]):
+            if any(k in upper for k in ["CERRADO", "FESTIVIDAD", "FESTIVO", "ALMUDENA", "NO LECTIVO", "VACACIONES", "FELICES FIESTAS"]):
                 es_festivo = True
                 break
-            if re.search(r"(Kcal|Prot|Lip|HC|Departamento|Enasui|Reglamento|alérgenos|Agricultura|Neurosaludables|Certificaciones|Concienciados|Estándar|Utilizamos|teléfono|918729230|página WEB|elaboración|2610104|COAPRA|IVAC|GLUTEN|Alimentos de|Responsable)", linea, re.IGNORECASE):
+            if re.search(r"(\bKcal\b|\bProt\b|\bLip\b|\bHC\b|\bAGS\b|Departamento|Enasui|Reglamento|alérgenos|Agricultura|Neurosaludables|Certificaciones|Concienciados|Estándar|Utilizamos|teléfono|918729230|página WEB|elaboración|2610104|COAPRA|IVAC|GLUTEN|Alimentos de|Responsable)", linea, re.IGNORECASE):
                 continue
-            linea_clean = re.sub(r"^[\.\*\-\•\s]+", "", linea).strip()
-            if len(linea_clean) > 2:
-                limpias.append(linea_clean)
+            if "/" in linea:
+                tiene_slash = True
+            filtradas.append(linea)
 
-        if es_festivo or not limpias:
+        if es_festivo or not filtradas:
+            continue
+
+        if tiene_slash:
+            limpias = limpiar_celda_bilingue(filtradas)
+        else:
+            limpias = []
+            for l in filtradas:
+                lc = re.sub(r"^[\.\*\-\•\s]+", "", l).strip()
+                if len(lc) > 2:
+                    limpias.append(lc)
+
+        if not limpias:
             continue
 
         postre = "Fruta de temporada"
         platos = []
         for l in limpias:
-            if any(p in l.lower() for p in ["fruta", "yogur", "natillas", "flan", "lácteo", "lacteo"]):
+            if any(p in l.lower() for p in [
+                "fruta", "yogur", "natillas", "flan", "lácteo", "lacteo",
+                "mandarina", "plátano", "platano", "pera", "manzana", "naranja", "melón", "melon", "sandía", "sandia"
+            ]):
                 postre = l
             else:
                 platos.append(l)
 
         platos_unidos = []
         for p in platos:
-            if platos_unidos and (platos_unidos[-1].endswith(("y", "con", "de", "al", "a la", "y pimenton", "y pimentón")) or p[0].islower()):
+            if platos_unidos and (
+                platos_unidos[-1].endswith(("y", "con", "de", "al", "a la", "sin", "y pimenton", "y pimentón"))
+                or p[0].islower()
+            ):
                 platos_unidos[-1] = f"{platos_unidos[-1]} {p}"
             else:
                 platos_unidos.append(p)
@@ -345,120 +375,9 @@ def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
 
     return dias_extraidos
 
-# ==========================================
-# 2. PARSER CON IA LIGERA Y SIN REINTENTOS LENTOS (CEIP EL RASO)
-# ==========================================
-
-def extraer_texto_elraso(ruta_pdf: Path) -> str:
-    reader = PdfReader(str(ruta_pdf))
-    paginas = []
-    for i, page in enumerate(reader.pages, start=1):
-        texto = page.extract_text() or ""
-        if texto.strip():
-            paginas.append(f"--- PÁGINA {i} ---\n{texto}")
-    veg = [p for p in paginas if "vegetarian" in p.lower()]
-    return "\n\n".join(veg if veg else paginas)
-
-def procesar_elraso_con_ia(ruta_pdf: Path, nuevo_hash: str, nombre_centro: str, url_origen: str) -> dict:
-    texto_pdf = extraer_texto_elraso(ruta_pdf)
-
-    # Forzar IPv4 en httpx (local_address="0.0.0.0") y 1 solo intento por modelo para evitar esperas de minutos en RPi
-    http_client_ipv4 = httpx.Client(
-        transport=httpx.HTTPTransport(local_address="0.0.0.0"),
-        timeout=httpx.Timeout(12.0, connect=5.0),
-    )
-    client = genai.Client(
-        http_options=types.HttpOptions(
-            timeout=12_000,
-            httpx_client=http_client_ipv4,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        )
-    )
-
-    prompt = (
-        f"Extrae el menú escolar mensual de '{nombre_centro}'. "
-        "Si hay varias dietas/alergias, extrae ÚNICAMENTE el menú OVOLACTOVEGETARIANO o VEGETARIANO. "
-        "Devuelve mes y cada día lectivo con fecha (YYYY-MM-DD), primero, segundo y postre limpios."
-    )
-
-    if len(texto_pdf.strip()) > 100:
-        print(f"[{nombre_centro}] Enviando texto compacto a IA ({len(texto_pdf)} chars)...")
-        contenido = [prompt, texto_pdf]
-    else:
-        print(f"[{nombre_centro}] PDF sin texto extraíble, enviando bytes...")
-        parte_pdf = types.Part.from_bytes(data=ruta_pdf.read_bytes(), mime_type="application/pdf")
-        contenido = [parte_pdf, prompt]
-
-    config_rapida = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=MenuMensualBasico,
-        temperature=0.1,
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
-    )
-
-    texto_json = None
-    errores_registrados: list[tuple[str, str, float]] = []
-
-    try:
-        for modelo in MODELOS_ACTIVOS:
-            inicio = time.time()
-            try:
-                print(f"Analizando {nombre_centro} con {modelo}...")
-                response = client.models.generate_content(
-                    model=modelo,
-                    contents=contenido,
-                    config=config_rapida,
-                )
-                print(f"✓ Completado con {modelo} en {time.time() - inicio:.1f}s")
-                texto_json = response.text
-                break
-            except Exception as e:
-                duracion = time.time() - inicio
-                err_str = f"{type(e).__name__}: {e}"
-                print(f"↳ {modelo} falló tras {duracion:.1f}s ({err_str[:140]}), saltando...")
-                errores_registrados.append((modelo, err_str, duracion))
-    finally:
-        http_client_ipv4.close()
-
-    if not texto_json:
-        raise RuntimeError(formatear_error_gemini(errores_registrados))
-
-    datos_base = json.loads(texto_json)
-    dias_completos = []
-    for idx, d in enumerate(datos_base.get("dias", [])):
-        titulo, detalle, url = elegir_cena_equilibrada(d["primero"], d["segundo"], idx)
-        dias_completos.append({
-            "fecha": d["fecha"],
-            "primero": d["primero"],
-            "segundo": d["segundo"],
-            "postre": d["postre"],
-            "cena_titulo": titulo,
-            "cena_detalle": detalle,
-            "receta_url": url,
-        })
-
-    return {
-        "mes": datos_base.get("mes", ""),
-        "centro": nombre_centro,
-        "hash_pdf": nuevo_hash,
-        "url_origen": url_origen,
-        "dias": dias_completos,
-    }
-
-# ==========================================
-# 3. PUNTO DE ENTRADA UNIFICADO
-# ==========================================
-
 def procesar_pdf_a_json(ruta_pdf: Path, ruta_json: Path, nombre_centro: str, url_origen: str = "Subido manualmente por Telegram") -> dict:
     contenido_bytes = ruta_pdf.read_bytes()
     nuevo_hash = calcular_hash(contenido_bytes)
-
-    if "raso" in nombre_centro.lower():
-        resultado = procesar_elraso_con_ia(ruta_pdf, nuevo_hash, nombre_centro, url_origen)
-        with open(ruta_json, "w", encoding="utf-8") as f:
-            json.dump(resultado, f, ensure_ascii=False, indent=2)
-        print(f"[{nombre_centro}] Menú actualizado con IA: {resultado.get('mes')} ({len(resultado.get('dias', []))} días).")
-        return resultado
 
     reader = PdfReader(str(ruta_pdf))
     textos_paginas = [(i, p, p.extract_text() or "") for i, p in enumerate(reader.pages)]
@@ -529,8 +448,8 @@ def actualizar_menu_si_procede() -> bool:
     return True
 
 if __name__ == "__main__":
-    from dotenv import load_dotenv
-    load_dotenv()
-    if ARCHIVO_JSON_ELRASO.exists():
-        ARCHIVO_JSON_ELRASO.unlink()
     actualizar_menu_si_procede()
+    with open(ARCHIVO_JSON_ELRASO, "r", encoding="utf-8") as f:
+        res = json.load(f)
+    for d in res["dias"]:
+        print(f"{d['fecha']}: {d['primero']} | {d['segundo']} | {d['postre']}")
