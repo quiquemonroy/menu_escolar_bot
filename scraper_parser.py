@@ -461,8 +461,11 @@ def actualizar_menu_si_procede() -> bool:
     return True
 
 if __name__ == "__main__":
+    if ARCHIVO_PDF_ELRASO.exists() and not ARCHIVO_JSON_ELRASO.exists():
+        procesar_pdf_a_json(ARCHIVO_PDF_ELRASO, ARCHIVO_JSON_ELRASO, "CEIP El Raso")
     actualizar_menu_si_procede()
-    with open(ARCHIVO_JSON_ELRASO, "r", encoding="utf-8") as f:
-        res = json.load(f)
-    for d in res["dias"]:
-        print(f"{d['fecha']}: {d['primero']} | {d['segundo']} | {d['postre']}")
+    if ARCHIVO_JSON_ELRASO.exists():
+        with open(ARCHIVO_JSON_ELRASO, "r", encoding="utf-8") as f:
+            res = json.load(f)
+        for d in res["dias"]:
+            print(f"{d['fecha']}: {d['primero']} | {d['segundo']} | {d['postre']}")

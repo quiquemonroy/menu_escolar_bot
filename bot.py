@@ -690,6 +690,12 @@ async def post_init(application: Application) -> None:
         ("ayuda", "Ver cómo funciona y cómo subir PDFs"),
         ("logout", "Cerrar sesión y borrar tus avisos"),
     ])
+    if not ARCHIVO_JSON_ELRASO.exists():
+        print("menus/elraso.json no existe al arrancar; cargando CEIP El Raso automáticamente...")
+        try:
+            await asyncio.to_thread(actualizar_menu_si_procede)
+        except Exception as e:
+            print(f"No se pudo cargar El Raso al arrancar: {e}")
 
 def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
