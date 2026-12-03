@@ -58,6 +58,19 @@ BANCO_CENAS = {
     ],
 }
 
+def normalizar_capitalizacion(texto: str) -> str:
+    if not texto:
+        return texto
+    partes = []
+    for sub in texto.split("·"):
+        s = sub.strip()
+        if not s:
+            continue
+        s = s[0].upper() + s[1:].lower()
+        s = re.sub(r"\beco\b", "ECO", s)
+        partes.append(s)
+    return " · ".join(partes)
+
 def elegir_cena_equilibrada(primero: str, segundo: str, indice: int) -> tuple[str, str, str]:
     texto = f"{primero} {segundo}".lower()
     if any(k in texto for k in ["lenteja", "garbanzo", "alubia", "judía", "judia", "guisante"]):
@@ -368,9 +381,9 @@ def parsear_calendario_local(page, mes: int, anio: int) -> list[dict]:
 
         dias_extraidos.append({
             "fecha": fecha_dt.strftime("%Y-%m-%d"),
-            "primero": primero,
-            "segundo": segundo,
-            "postre": postre,
+            "primero": normalizar_capitalizacion(primero),
+            "segundo": normalizar_capitalizacion(segundo),
+            "postre": normalizar_capitalizacion(postre),
         })
 
     return dias_extraidos
